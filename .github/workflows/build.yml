@@ -1,0 +1,793 @@
+name: Build Yggdrasil OpenWrt 25.12 APKs
+
+on:
+  schedule:
+    - cron: "0 0 */2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  OPENWRT_VERSION: 25.12.6
+  CONTAINER: ghcr.io/openwrt/sdk
+  FEED_BRANCH: gh-pages
+  FEED_ROOT: 25.12
+
+jobs:
+  check:
+    name: Check Yggdrasil stable release
+    runs-on: [self-hosted, Linux, X64]
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      hash: ${{ steps.check.outputs.hash }}
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Check runner prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for command_name in docker curl jq git sha256sum openssl; do
+            command -v "$command_name" >/dev/null || {
+              echo "ERROR: Required command not found: $command_name"
+              exit 1
+            }
+          done
+          docker info >/dev/null 2>&1 || {
+            echo "ERROR: Docker daemon is not accessible by the runner user."
+            exit 1
+          }
+
+      - name: Check latest stable Yggdrasil release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            https://api.github.com/repos/yggdrasil-network/yggdrasil-go/releases/latest)"
+
+          UPSTREAM_TAG="$(jq -er '.tag_name' <<< "$RELEASE_JSON")"
+          if ! [[ "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Unexpected stable Yggdrasil tag: ${UPSTREAM_TAG:-<empty>}"
+            exit 1
+          fi
+          UPSTREAM_VERSION="${UPSTREAM_TAG#v}"
+          echo "Latest upstream stable: ${UPSTREAM_TAG}"
+
+          CURRENT_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100" |
+            jq -r '[.[] | select(.draft == false and .prerelease == false) |
+              select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0].tag_name // ""')"
+
+          BUILD=false
+          if [ -z "$CURRENT_TAG" ]; then
+            BUILD=true
+            echo "No previous stable package release found; initial build required."
+          else
+            CURRENT_VERSION="${CURRENT_TAG#v}"
+            echo "Latest published package release: ${CURRENT_TAG}"
+            if [ "$(printf '%s\n%s\n' "$CURRENT_VERSION" "$UPSTREAM_VERSION" |
+                sort -V | tail -n 1)" = "$UPSTREAM_VERSION" ] &&
+               [ "$CURRENT_VERSION" != "$UPSTREAM_VERSION" ]; then
+              BUILD=true
+              echo "New upstream release detected."
+            else
+              echo "No newer upstream release; build is not required."
+            fi
+          fi
+
+          MAKEFILE_VERSION="$(sed -n 's/^PKG_VERSION:=//p' yggdrasil/Makefile | head -n 1 || true)"
+          if [ -n "$MAKEFILE_VERSION" ] &&
+             [ "$(printf '%s\n%s\n' "$UPSTREAM_VERSION" "$MAKEFILE_VERSION" |
+                 sort -V | tail -n 1)" = "$MAKEFILE_VERSION" ] &&
+             [ "$MAKEFILE_VERSION" != "$UPSTREAM_VERSION" ]; then
+            echo "WARNING: Makefile version ${MAKEFILE_VERSION} is newer than upstream."
+            BUILD=false
+          fi
+
+          {
+            echo "build=$BUILD"
+            echo "version=$UPSTREAM_VERSION"
+            echo "tag=$UPSTREAM_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$BUILD" != true ]; then
+            exit 0
+          fi
+
+          SOURCE_URL="https://codeload.github.com/yggdrasil-network/yggdrasil-go/tar.gz/${UPSTREAM_TAG}"
+          TMP="$(mktemp)"
+          trap 'rm -f "$TMP"' EXIT
+          curl -fsSL --retry 5 --retry-delay 2 "$SOURCE_URL" -o "$TMP"
+          HASH="$(sha256sum "$TMP" | awk '{print $1}')"
+          echo "Source SHA256: ${HASH}"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+  update-makefile:
+    name: Update and commit Yggdrasil package metadata
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+
+      - name: Checkout workflow branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Update Yggdrasil Makefile
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+          HASH: ${{ needs.check.outputs.hash }}
+        run: |
+          set -euo pipefail
+          test -n "$VERSION"
+          test -n "$TAG"
+          test -n "$HASH"
+          test -f yggdrasil/Makefile
+
+          SOURCE_URL="https://codeload.github.com/yggdrasil-network/yggdrasil-go/tar.gz/${TAG}?"
+          sed -i \
+            -e "s/^PKG_VERSION:=.*/PKG_VERSION:=${VERSION}/" \
+            -e "s#^PKG_SOURCE_URL:=.*#PKG_SOURCE_URL:=${SOURCE_URL}#" \
+            -e "s/^PKG_HASH:=.*/PKG_HASH:=${HASH}/" \
+            yggdrasil/Makefile
+
+          grep -E '^PKG_(NAME|VERSION|RELEASE|SOURCE|SOURCE_URL|BUILD_DIR|HASH):' yggdrasil/Makefile
+          git diff --check
+          if git diff --quiet -- yggdrasil/Makefile; then
+            echo "Yggdrasil Makefile already matches ${VERSION}."
+            exit 0
+          fi
+
+          if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
+            echo "ERROR: Makefile update can only be pushed from a branch ref."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add yggdrasil/Makefile
+          git commit -m "Update Yggdrasil to ${TAG}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+  discover:
+    name: Discover OpenWrt 25.12.6 Go architectures
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    outputs:
+      matrix: ${{ steps.arch.outputs.matrix }}
+      count: ${{ steps.arch.outputs.count }}
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+
+      - name: Discover published OpenWrt package architectures
+        id: arch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INDEX_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/packages/"
+          INDEX="$(curl -fsSL --retry 5 --retry-delay 2 "$INDEX_URL")"
+
+          mapfile -t PUBLISHED < <(
+            grep -oE 'href="[A-Za-z0-9_.+-]+/"' <<< "$INDEX" |
+              cut -d '"' -f 2 |
+              sed 's#/$##' |
+              grep -Ev '^(all|noarch)$' |
+              sort -u
+          )
+
+          # These are the OpenWrt Go target families supported by the 25.12
+          # golang package metadata. Yggdrasil is a Go application.
+          SUPPORTED=()
+          for ARCH in "${PUBLISHED[@]}"; do
+            case "$ARCH" in
+              aarch64_*|arm_*|i386_*|i686_*|loongarch64_*|mips_*|mips64_*|mips64el_*|mipsel_*|riscv64_*|x86_64)
+                SUPPORTED+=("$ARCH")
+                ;;
+              *)
+                echo "Skipping ${ARCH}: not a supported OpenWrt Go architecture."
+                ;;
+            esac
+          done
+
+          if [ "${#SUPPORTED[@]}" -eq 0 ]; then
+            echo "ERROR: No supported OpenWrt Go package architectures found at ${INDEX_URL}"
+            exit 1
+          fi
+
+          MATRIX="$(printf '%s\n' "${SUPPORTED[@]}" |
+            jq -R -s -c 'split("\n") | map(select(length > 0)) | {arch: .}')"
+
+          echo "Discovered ${#SUPPORTED[@]} architectures:"
+          printf ' - %s\n' "${SUPPORTED[@]}"
+          {
+            echo "matrix=${MATRIX}"
+            echo "count=${#SUPPORTED[@]}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Yggdrasil and LuCI (${{ matrix.arch }})
+    needs:
+      - check
+      - discover
+      - update-makefile
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.discover.outputs.matrix).arch }}
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+
+      - name: Check runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          for command_name in docker git; do
+            command -v "$command_name" >/dev/null || {
+              echo "ERROR: Required command not found: $command_name"
+              exit 1
+            }
+          done
+          docker info >/dev/null 2>&1 || {
+            echo "ERROR: Docker daemon is not accessible."
+            exit 1
+          }
+
+      - name: Checkout updated package branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+
+      - name: Verify package files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f yggdrasil/Makefile
+          test -f yggdrasil/files/yggdrasil.sh
+          test -f luci-proto-yggdrasil/Makefile
+          test -f luci-proto-yggdrasil/root/usr/libexec/rpcd/luci.yggdrasil
+          test -f luci-proto-yggdrasil/root/usr/libexec/rpcd/luci.yggdrasil-jumper
+          test -f luci-proto-yggdrasil/root/usr/share/rpcd/acl.d/luci-proto-yggdrasil.json
+          test -f luci-proto-yggdrasil/htdocs/luci-static/resources/protocol/yggdrasil.js
+
+      - name: Prepare clean SDK output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf artifacts matrix-output publish
+          mkdir -p artifacts publish
+          echo "Requested SDK selector: ${{ matrix.arch }}"
+
+      - name: Build Yggdrasil and LuCI packages
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
+          FEEDNAME: action
+          PACKAGES: yggdrasil luci-proto-yggdrasil
+          INDEX: 1
+          PRIVATE_KEY: ${{ secrets.APK_SIGNING_KEY }}
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+          BUILD_LOG: 1
+          V: s
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+          FEED_DIR: ${{ github.workspace }}
+
+      - name: Collect APKs and signed package indexes
+        shell: bash
+        env:
+          REQUESTED_ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.check.outputs.version }}
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+
+          PACKAGES_ROOT="${GITHUB_WORKSPACE}/artifacts/bin/packages"
+          test -d "$PACKAGES_ROOT" || {
+            echo "ERROR: SDK did not create ${PACKAGES_ROOT}"
+            find artifacts -maxdepth 7 -print | sort || true
+            exit 1
+          }
+
+          collect_package() {
+            local package_prefix="$1"
+            local -a matches=()
+
+            mapfile -t matches < <(
+              find "$PACKAGES_ROOT" -type f -name "${package_prefix}-*.apk" -print | sort
+            )
+
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "ERROR: Expected exactly one ${package_prefix} APK; found ${#matches[@]}."
+              printf '%s\n' "${matches[@]}"
+              find "$PACKAGES_ROOT" -type f \( -name '*.apk' -o -name 'packages.adb' \) -print | sort || true
+              return 1
+            fi
+
+            local apk="${matches[0]}"
+            local relative="${apk#"$PACKAGES_ROOT"/}"
+            local package_arch="${relative%%/*}"
+            local package_dir
+            package_dir="$(dirname "$apk")"
+            local index="${package_dir}/packages.adb"
+
+            if [ ! -s "$index" ]; then
+              index="$(find "${PACKAGES_ROOT}/${package_arch}" -type f -name packages.adb -print -quit)"
+            fi
+            if [ -z "$index" ] || [ ! -s "$index" ]; then
+              echo "ERROR: Missing signed packages.adb for ${package_prefix} (${package_arch})."
+              return 1
+            fi
+
+            local output="${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}/feed/${package_arch}"
+            mkdir -p "$output"
+            cp "$apk" "$output/"
+            cp "$index" "${output}/packages.adb"
+
+            printf '%s\n' "$package_arch" >> \
+              "${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}/metadata/feed-arches.txt"
+
+            local release_name="${package_prefix}-${VERSION}-${REQUESTED_ARCH}.apk"
+            cp "$apk" \
+              "${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}/release/${release_name}"
+
+            echo "Collected ${package_prefix}:"
+            echo "  SDK selector: ${REQUESTED_ARCH}"
+            echo "  APK architecture: ${package_arch}"
+            echo "  APK: ${apk}"
+            echo "  Index: ${index}"
+          }
+
+          test -n "${APK_SIGNING_KEY:-}" || {
+            echo "ERROR: APK_SIGNING_KEY secret is empty."
+            exit 1
+          }
+
+          OUT="${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}"
+          mkdir -p "${OUT}/release" "${OUT}/metadata"
+          : > "${OUT}/metadata/feed-arches.txt"
+
+          collect_package yggdrasil
+          collect_package luci-proto-yggdrasil
+
+          sort -u "${OUT}/metadata/feed-arches.txt" -o "${OUT}/metadata/feed-arches.txt"
+
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$APK_SIGNING_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          # Derive the public key used to sign the SDK-generated APK index.
+          openssl pkey -in "$KEY_FILE" -pubout \
+            -out "${OUT}/metadata/yggdrasil-feed.pub.pem"
+          while IFS= read -r package_arch; do
+            [ -n "$package_arch" ] || continue
+            cp "${OUT}/metadata/yggdrasil-feed.pub.pem" \
+              "${OUT}/feed/${package_arch}/yggdrasil-feed.pub.pem"
+          done < "${OUT}/metadata/feed-arches.txt"
+          rm -f "${OUT}/metadata/yggdrasil-feed.pub.pem"
+
+          echo "Collected output:"
+          find "$OUT" -maxdepth 5 -type f -print | sort
+
+      - name: Upload architecture build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yggdrasil-feed-${{ matrix.arch }}
+          path: matrix-output/**
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create Release and publish APK feed
+    needs:
+      - check
+      - discover
+      - build
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: yggdrasil-feed-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify and aggregate build outputs
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          EXPECTED_BUILDS: ${{ needs.discover.outputs.count }}
+        run: |
+          set -euo pipefail
+
+          test -d artifacts || {
+            echo "ERROR: Downloaded artifacts directory is missing."
+            exit 1
+          }
+
+          mapfile -t REQUESTED_ARCHES < <(
+            find artifacts -mindepth 1 -maxdepth 1 -type d \
+              ! -name release ! -name feed -printf '%f\n' | sort
+          )
+
+          echo "Expected SDK builds: ${EXPECTED_BUILDS}"
+          echo "Downloaded SDK outputs: ${#REQUESTED_ARCHES[@]}"
+          if [ "${#REQUESTED_ARCHES[@]}" -ne "$EXPECTED_BUILDS" ]; then
+            echo "ERROR: Missing SDK build artifacts."
+            find artifacts -maxdepth 6 -print | sort
+            exit 1
+          fi
+
+          mkdir -p artifacts/release artifacts/feed
+          declare -A SEEN_APK_HASH=()
+          declare -A SEEN_KEY_HASH=()
+          declare -A SEEN_INDEX_HASH=()
+
+          for REQUESTED_ARCH in "${REQUESTED_ARCHES[@]}"; do
+            ROOT="artifacts/${REQUESTED_ARCH}"
+            test -d "${ROOT}/release"
+            test -s "${ROOT}/metadata/feed-arches.txt"
+
+            RELEASE_COUNT="$(find "${ROOT}/release" -maxdepth 1 -type f -name '*.apk' | wc -l)"
+            if [ "$RELEASE_COUNT" -ne 2 ]; then
+              echo "ERROR: Expected two release APKs for ${REQUESTED_ARCH}; found ${RELEASE_COUNT}."
+              find "$ROOT" -type f -print | sort
+              exit 1
+            fi
+
+            while IFS= read -r RELEASE_APK; do
+              [ -n "$RELEASE_APK" ] || continue
+              DEST="artifacts/release/$(basename "$RELEASE_APK")"
+              if [ -e "$DEST" ]; then
+                echo "ERROR: Duplicate release asset name: ${DEST}"
+                exit 1
+              fi
+              cp "$RELEASE_APK" "$DEST"
+            done < <(find "${ROOT}/release" -maxdepth 1 -type f -name '*.apk' | sort)
+
+            while IFS= read -r PACKAGE_ARCH; do
+              [ -n "$PACKAGE_ARCH" ] || continue
+              SOURCE="${ROOT}/feed/${PACKAGE_ARCH}"
+              test -d "$SOURCE"
+
+              mapfile -t SOURCE_APKS < <(
+                find "$SOURCE" -maxdepth 1 -type f -name '*.apk' -print | sort
+              )
+              if [ "${#SOURCE_APKS[@]}" -ne 1 ] || \
+                 [ ! -s "${SOURCE}/packages.adb" ] || \
+                 [ ! -s "${SOURCE}/yggdrasil-feed.pub.pem" ]; then
+                echo "ERROR: Incomplete feed output for ${REQUESTED_ARCH} -> ${PACKAGE_ARCH}."
+                find "$ROOT" -type f -print | sort
+                exit 1
+              fi
+
+              DEST="artifacts/feed/${PACKAGE_ARCH}"
+              mkdir -p "$DEST"
+              APK="${SOURCE_APKS[0]}"
+              APK_NAME="$(basename "$APK")"
+              APK_HASH="$(sha256sum "$APK" | awk '{print $1}')"
+              INDEX_HASH="$(sha256sum "${SOURCE}/packages.adb" | awk '{print $1}')"
+              KEY_HASH="$(sha256sum "${SOURCE}/yggdrasil-feed.pub.pem" | awk '{print $1}')"
+              ID="${PACKAGE_ARCH}:${APK_NAME}"
+
+              if [ -e "${DEST}/${APK_NAME}" ]; then
+                EXISTING_HASH="$(sha256sum "${DEST}/${APK_NAME}" | awk '{print $1}')"
+                if [ "$EXISTING_HASH" != "$APK_HASH" ]; then
+                  echo "ERROR: Different APK binaries map to ${PACKAGE_ARCH}/${APK_NAME}."
+                  echo "Conflicting SDK selector: ${REQUESTED_ARCH}"
+                  echo "Existing SHA256: ${EXISTING_HASH}"
+                  echo "Current SHA256:  ${APK_HASH}"
+                  exit 1
+                fi
+                echo "Verified duplicate APK: ${PACKAGE_ARCH}/${APK_NAME}"
+              else
+                cp "$APK" "${DEST}/"
+              fi
+
+              if [ -e "${DEST}/yggdrasil-feed.pub.pem" ]; then
+                EXISTING_KEY_HASH="$(sha256sum "${DEST}/yggdrasil-feed.pub.pem" | awk '{print $1}')"
+                if [ "$EXISTING_KEY_HASH" != "$KEY_HASH" ]; then
+                  echo "ERROR: Different signing keys for package architecture ${PACKAGE_ARCH}."
+                  exit 1
+                fi
+              else
+                cp "${SOURCE}/yggdrasil-feed.pub.pem" "${DEST}/"
+              fi
+
+              if [ -e "${DEST}/packages.adb" ]; then
+                EXISTING_INDEX_HASH="$(sha256sum "${DEST}/packages.adb" | awk '{print $1}')"
+                if [ "$EXISTING_INDEX_HASH" != "$INDEX_HASH" ]; then
+                  echo "WARNING: Signed index differs for ${PACKAGE_ARCH}."
+                  echo "Keeping the first index; matching APK content and signing key were verified."
+                fi
+              else
+                cp "${SOURCE}/packages.adb" "${DEST}/packages.adb"
+              fi
+            done < "${ROOT}/metadata/feed-arches.txt"
+          done
+
+          EXPECTED_RELEASE_APKS=$((EXPECTED_BUILDS * 2))
+          FOUND_RELEASE_APKS="$(find artifacts/release -maxdepth 1 -type f -name '*.apk' | wc -l)"
+          if [ "$FOUND_RELEASE_APKS" -ne "$EXPECTED_RELEASE_APKS" ]; then
+            echo "ERROR: Expected ${EXPECTED_RELEASE_APKS} release APKs; found ${FOUND_RELEASE_APKS}."
+            exit 1
+          fi
+
+          mapfile -t FEED_ARCHES < <(
+            find artifacts/feed -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          )
+          if [ "${#FEED_ARCHES[@]}" -eq 0 ]; then
+            echo "ERROR: No package feed architectures were aggregated."
+            exit 1
+          fi
+
+          for PACKAGE_ARCH in "${FEED_ARCHES[@]}"; do
+            DIR="artifacts/feed/${PACKAGE_ARCH}"
+            test -s "${DIR}/packages.adb"
+            test -s "${DIR}/yggdrasil-feed.pub.pem"
+            test -n "$(find "$DIR" -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          done
+
+          FIRST_ARCH="${FEED_ARCHES[0]}"
+          install -m 0644 \
+            "artifacts/feed/${FIRST_ARCH}/yggdrasil-feed.pub.pem" \
+            artifacts/release/yggdrasil-feed.pub.pem
+
+          echo "Verified ${EXPECTED_BUILDS} SDK builds."
+          echo "Release APKs: ${FOUND_RELEASE_APKS}"
+          echo "Published feed architectures: ${#FEED_ARCHES[@]}"
+          printf ' - %s\n' "${FEED_ARCHES[@]}"
+
+      - name: Create or update GitHub Release
+        timeout-minutes: 15
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.check.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          command -v gh >/dev/null || {
+            echo "ERROR: GitHub CLI (gh) is required on the release runner."
+            exit 1
+          }
+
+          shopt -s nullglob
+          FILES=(artifacts/release/*.apk artifacts/release/yggdrasil-feed.pub.pem)
+          if [ "${#FILES[@]}" -lt 3 ]; then
+            echo "ERROR: Release assets are missing."
+            exit 1
+          fi
+
+          retry() {
+            local attempt=1
+            local delays=(5 15 30 60)
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge 5 ]; then
+                echo "ERROR: Command failed after five attempts."
+                return 1
+              fi
+              local delay="${delays[$((attempt - 1))]}"
+              echo "Attempt ${attempt} failed; retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+
+          if ! gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            if ! retry gh release create "$RELEASE_TAG" \
+                --repo "$GH_REPO" \
+                --title "Yggdrasil ${RELEASE_VERSION}" \
+                --generate-notes; then
+              retry gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null
+            fi
+          fi
+
+          retry gh release upload "$RELEASE_TAG" \
+            "${FILES[@]}" \
+            --repo "$GH_REPO" \
+            --clobber
+
+          echo "GitHub Release assets uploaded."
+
+      - name: Publish OpenWrt APK feed to gh-pages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" "$FEED_BRANCH" >/dev/null 2>&1; then
+            git clone --depth 1 --branch "$FEED_BRANCH" "$REPO_URL" "$WORK/repo"
+          else
+            mkdir -p "$WORK/repo"
+            git -C "$WORK/repo" init
+            git -C "$WORK/repo" checkout --orphan "$FEED_BRANCH"
+            touch "$WORK/repo/.nojekyll"
+            git -C "$WORK/repo" config user.name "github-actions[bot]"
+            git -C "$WORK/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$WORK/repo" add .nojekyll
+            git -C "$WORK/repo" commit -m "Initialize Yggdrasil APK feed"
+            git -C "$WORK/repo" remote add origin "$REPO_URL"
+          fi
+
+          REPO="$WORK/repo"
+          mkdir -p "$REPO/$FEED_ROOT"
+
+          mapfile -t FEED_ARCHES < <(
+            find "${GITHUB_WORKSPACE}/artifacts/feed" \
+              -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          )
+          if [ "${#FEED_ARCHES[@]}" -eq 0 ]; then
+            echo "ERROR: No verified feed architectures to publish."
+            exit 1
+          fi
+
+          for PACKAGE_ARCH in "${FEED_ARCHES[@]}"; do
+            SOURCE="${GITHUB_WORKSPACE}/artifacts/feed/${PACKAGE_ARCH}"
+            DEST="${REPO}/${FEED_ROOT}/${PACKAGE_ARCH}"
+            test -s "${SOURCE}/packages.adb"
+            test -s "${SOURCE}/yggdrasil-feed.pub.pem"
+            rm -rf "$DEST"
+            mkdir -p "$DEST"
+            cp "${SOURCE}/"*.apk "$DEST/"
+            cp "${SOURCE}/packages.adb" "$DEST/packages.adb"
+          done
+
+          cp artifacts/release/yggdrasil-feed.pub.pem \
+            "$REPO/$FEED_ROOT/yggdrasil-feed.pub.pem"
+          touch "$REPO/.nojekyll"
+
+          {
+            echo "# Yggdrasil OpenWrt APK feed"
+            echo
+            echo "OpenWrt: ${OPENWRT_VERSION}"
+            echo "Yggdrasil: ${VERSION}"
+            echo
+            echo "## Public signing key"
+            echo
+            echo "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/${FEED_ROOT}/yggdrasil-feed.pub.pem"
+            echo
+            echo "## Repository indexes"
+            echo
+            echo "Add the repository index for your OpenWrt package architecture:"
+            echo
+            for PACKAGE_ARCH in "${FEED_ARCHES[@]}"; do
+              echo "- \`${PACKAGE_ARCH}\`:"
+              echo "  \`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/${FEED_ROOT}/${PACKAGE_ARCH}/packages.adb\`"
+            done
+            echo
+            echo "## Install"
+            echo
+            echo "Install the public key as \`/etc/apk/keys/yggdrasil-feed.pem\`, then add the appropriate repository URL to your APK repositories configuration."
+            echo
+            echo "```sh"
+            echo "apk update"
+            echo "apk add yggdrasil luci-proto-yggdrasil"
+            echo "```"
+          } > "$REPO/README.md"
+
+          cd "$REPO"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Feed is already up to date."
+            exit 0
+          fi
+
+          git commit -m "Publish Yggdrasil ${TAG} APK feed"
+          git push origin "$FEED_BRANCH"
+
+      - name: Write installation instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/${FEED_ROOT}"
+          KEY="${BASE}/yggdrasil-feed.pub.pem"
+
+          {
+            echo "## Yggdrasil OpenWrt APK feed"
+            echo
+            echo "Yggdrasil ${{ needs.check.outputs.version }}"
+            echo
+            echo "### Install trust key once"
+            echo
+            echo '```sh'
+            echo "wget -qO /etc/apk/keys/yggdrasil-feed.pem ${KEY}"
+            echo '```'
+            echo
+            echo "### Add repository"
+            echo
+            echo "Add the repository index matching your OpenWrt package architecture:"
+            echo
+            echo '```sh'
+            echo "echo '${BASE}/<PACKAGE_ARCH>/packages.adb' >> /etc/apk/repositories.d/yggdrasil.list"
+            echo "apk update"
+            echo "apk add yggdrasil luci-proto-yggdrasil"
+            echo '```'
+            echo
+            echo "### Update"
+            echo
+            echo '```sh'
+            echo "apk update"
+            echo "apk upgrade yggdrasil luci-proto-yggdrasil"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  skip:
+    name: No new stable release
+    needs: check
+    if: needs.check.outputs.build != 'true'
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - name: Show status
+        shell: bash
+        run: |
+          echo "No new Yggdrasil stable release needs to be built."
+          echo "Latest upstream version: ${{ needs.check.outputs.version }}"
