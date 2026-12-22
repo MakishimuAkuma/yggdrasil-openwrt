@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  OPENWRT_VERSION: 25.12.6
+  OPENWRT_VERSION: 25.12.7
   CONTAINER: ghcr.io/openwrt/sdk
   FEED_BRANCH: gh-pages
   FEED_ROOT: 25.12
@@ -263,7 +263,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for command_name in docker git; do
+          for command_name in docker git jq sha256sum; do
             command -v "$command_name" >/dev/null || {
               echo "ERROR: Required command not found: $command_name"
               exit 1
@@ -331,30 +331,99 @@ jobs:
             exit 1
           }
 
+          expected_package_version() {
+            local package_prefix="$1"
+            local makefile
+            case "$package_prefix" in
+              yggdrasil) makefile="${GITHUB_WORKSPACE}/yggdrasil/Makefile" ;;
+              luci-proto-yggdrasil) makefile="${GITHUB_WORKSPACE}/luci-proto-yggdrasil/Makefile" ;;
+              *) echo "ERROR: Unknown package: ${package_prefix}"; return 1 ;;
+            esac
+            test -s "$makefile" || {
+              echo "ERROR: Missing package Makefile: ${makefile}"
+              return 1
+            }
+            local pkg_version pkg_release
+            pkg_version="$(sed -n 's/^PKG_VERSION:=//p' "$makefile" | head -n 1)"
+            pkg_release="$(sed -n 's/^PKG_RELEASE:=//p' "$makefile" | head -n 1)"
+            [ -n "$pkg_version" ] || {
+              echo "ERROR: PKG_VERSION is missing in ${makefile}"
+              return 1
+            }
+            [ -n "$pkg_release" ] || pkg_release=1
+            printf '%s-r%s\n' "$pkg_version" "$pkg_release"
+          }
+
+          read_apk_metadata() {
+            local apk="$1"
+            local metadata_json
+            metadata_json="$(docker run --rm \
+              -v "${apk}:/tmp/package.apk:ro" \
+              alpine:3.23 sh -ec '
+                apk add --no-cache apk-tools >/dev/null
+                apk adbdump --format json /tmp/package.apk
+              ')" || {
+              echo "ERROR: Cannot read APK v3 metadata: ${apk}"
+              return 1
+            }
+            jq -er '[.info.name // empty, .info.version // empty, .info.arch // empty] |
+              select(length == 3) | @tsv' <<< "$metadata_json"
+          }
+
           collect_package() {
             local package_prefix="$1"
             local -a matches=()
-
             mapfile -t matches < <(
               find "$PACKAGES_ROOT" -type f -name "${package_prefix}-*.apk" -print | sort
             )
-
             if [ "${#matches[@]}" -ne 1 ]; then
               echo "ERROR: Expected exactly one ${package_prefix} APK; found ${#matches[@]}."
               printf '%s\n' "${matches[@]}"
-              find "$PACKAGES_ROOT" -type f \( -name '*.apk' -o -name 'packages.adb' \) -print | sort || true
+              find artifacts -maxdepth 7 -type f \( -name '*.apk' -o -name 'packages.adb' \) -print | sort || true
               return 1
             fi
 
             local apk="${matches[0]}"
             local relative="${apk#"$PACKAGES_ROOT"/}"
             local package_arch="${relative%%/*}"
-            local package_dir
+            local package_dir index metadata apk_name apk_version apk_arch expected_version
             package_dir="$(dirname "$apk")"
-            local index="${package_dir}/packages.adb"
+            index="${package_dir}/packages.adb"
+            metadata="$(read_apk_metadata "$apk")" || return 1
+            IFS=$'\t' read -r apk_name apk_version apk_arch <<< "$metadata"
+            expected_version="$(expected_package_version "$package_prefix")" || return 1
+
+            echo "Validating ${apk}:"
+            echo "  Expected package: ${package_prefix}"
+            echo "  Actual package:   ${apk_name}"
+            echo "  Expected version: ${expected_version}"
+            echo "  Actual version:   ${apk_version}"
+            echo "  Requested arch:   ${REQUESTED_ARCH}"
+            echo "  APK metadata arch:${apk_arch}"
+            echo "  Output directory: ${package_arch}"
+
+            [ "$apk_name" = "$package_prefix" ] || {
+              echo "ERROR: APK package name mismatch."
+              return 1
+            }
+            [ "$apk_version" = "$expected_version" ] || {
+              echo "ERROR: APK version mismatch."
+              return 1
+            }
+            if [ "$apk_arch" != "$REQUESTED_ARCH" ] || [ "$package_arch" != "$REQUESTED_ARCH" ]; then
+              echo "ERROR: SDK architecture mismatch; refusing to publish this APK."
+              echo "Requested architecture: ${REQUESTED_ARCH}"
+              echo "APK metadata architecture: ${apk_arch}"
+              echo "Output directory architecture: ${package_arch}"
+              return 1
+            fi
+            [ "$(basename "$apk")" = "${apk_name}-${apk_version}.apk" ] || {
+              echo "ERROR: APK filename does not match embedded metadata: $(basename "$apk")"
+              return 1
+            }
 
             if [ ! -s "$index" ]; then
-              index="$(find "${PACKAGES_ROOT}/${package_arch}" -type f -name packages.adb -print -quit)"
+              index="$(find "${PACKAGES_ROOT}/${package_arch}" -maxdepth 1 -type f -name packages.adb -print -quit)"
             fi
             if [ -z "$index" ] || [ ! -s "$index" ]; then
               echo "ERROR: Missing signed packages.adb for ${package_prefix} (${package_arch})."
@@ -365,19 +434,12 @@ jobs:
             mkdir -p "$output"
             cp "$apk" "$output/"
             cp "$index" "${output}/packages.adb"
-
             printf '%s\n' "$package_arch" >> \
               "${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}/metadata/feed-arches.txt"
 
-            local release_name="${package_prefix}-${VERSION}-${REQUESTED_ARCH}.apk"
-            cp "$apk" \
-              "${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}/release/${release_name}"
-
-            echo "Collected ${package_prefix}:"
-            echo "  SDK selector: ${REQUESTED_ARCH}"
-            echo "  APK architecture: ${package_arch}"
-            echo "  APK: ${apk}"
-            echo "  Index: ${index}"
+            local release_name="${apk_name}-${apk_version}-${REQUESTED_ARCH}.apk"
+            cp "$apk" "${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}/release/${release_name}"
+            echo "Verified ${package_prefix}; SHA256: $(sha256sum "$apk" | awk '{print $1}')"
           }
 
           test -n "${APK_SIGNING_KEY:-}" || {
@@ -393,6 +455,10 @@ jobs:
           collect_package luci-proto-yggdrasil
 
           sort -u "${OUT}/metadata/feed-arches.txt" -o "${OUT}/metadata/feed-arches.txt"
+          (
+            cd "$OUT"
+            find feed release -type f -name '*.apk' -print0 | sort -z | xargs -0 -r sha256sum
+          ) > "${OUT}/metadata/apk-sha256sums.txt"
 
           KEY_FILE="$(mktemp)"
           trap 'rm -f "$KEY_FILE"' EXIT
@@ -481,6 +547,11 @@ jobs:
             ROOT="artifacts/${REQUESTED_ARCH}"
             test -d "${ROOT}/release"
             test -s "${ROOT}/metadata/feed-arches.txt"
+            test -s "${ROOT}/metadata/apk-sha256sums.txt"
+            (
+              cd "$ROOT"
+              sha256sum -c metadata/apk-sha256sums.txt
+            )
 
             RELEASE_COUNT="$(find "${ROOT}/release" -maxdepth 1 -type f -name '*.apk' | wc -l)"
             if [ "$RELEASE_COUNT" -ne 2 ]; then
@@ -507,36 +578,36 @@ jobs:
               mapfile -t SOURCE_APKS < <(
                 find "$SOURCE" -maxdepth 1 -type f -name '*.apk' -print | sort
               )
-              if [ "${#SOURCE_APKS[@]}" -ne 1 ] || \
+              if [ "${#SOURCE_APKS[@]}" -ne 2 ] || \
                  [ ! -s "${SOURCE}/packages.adb" ] || \
                  [ ! -s "${SOURCE}/yggdrasil-feed.pub.pem" ]; then
-                echo "ERROR: Incomplete feed output for ${REQUESTED_ARCH} -> ${PACKAGE_ARCH}."
+                echo "ERROR: Expected two APKs and signed metadata for ${REQUESTED_ARCH} -> ${PACKAGE_ARCH}."
                 find "$ROOT" -type f -print | sort
                 exit 1
               fi
 
               DEST="artifacts/feed/${PACKAGE_ARCH}"
               mkdir -p "$DEST"
-              APK="${SOURCE_APKS[0]}"
-              APK_NAME="$(basename "$APK")"
-              APK_HASH="$(sha256sum "$APK" | awk '{print $1}')"
               INDEX_HASH="$(sha256sum "${SOURCE}/packages.adb" | awk '{print $1}')"
               KEY_HASH="$(sha256sum "${SOURCE}/yggdrasil-feed.pub.pem" | awk '{print $1}')"
-              ID="${PACKAGE_ARCH}:${APK_NAME}"
 
-              if [ -e "${DEST}/${APK_NAME}" ]; then
-                EXISTING_HASH="$(sha256sum "${DEST}/${APK_NAME}" | awk '{print $1}')"
-                if [ "$EXISTING_HASH" != "$APK_HASH" ]; then
-                  echo "ERROR: Different APK binaries map to ${PACKAGE_ARCH}/${APK_NAME}."
-                  echo "Conflicting SDK selector: ${REQUESTED_ARCH}"
-                  echo "Existing SHA256: ${EXISTING_HASH}"
-                  echo "Current SHA256:  ${APK_HASH}"
-                  exit 1
+              for APK in "${SOURCE_APKS[@]}"; do
+                APK_NAME="$(basename "$APK")"
+                APK_HASH="$(sha256sum "$APK" | awk '{print $1}')"
+                if [ -e "${DEST}/${APK_NAME}" ]; then
+                  EXISTING_HASH="$(sha256sum "${DEST}/${APK_NAME}" | awk '{print $1}')"
+                  if [ "$EXISTING_HASH" != "$APK_HASH" ]; then
+                    echo "ERROR: Different APK binaries map to ${PACKAGE_ARCH}/${APK_NAME}."
+                    echo "Conflicting SDK selector: ${REQUESTED_ARCH}"
+                    echo "Existing SHA256: ${EXISTING_HASH}"
+                    echo "Current SHA256:  ${APK_HASH}"
+                    exit 1
+                  fi
+                  echo "Verified duplicate APK: ${PACKAGE_ARCH}/${APK_NAME}"
+                else
+                  cp "$APK" "${DEST}/"
                 fi
-                echo "Verified duplicate APK: ${PACKAGE_ARCH}/${APK_NAME}"
-              else
-                cp "$APK" "${DEST}/"
-              fi
+              done
 
               if [ -e "${DEST}/yggdrasil-feed.pub.pem" ]; then
                 EXISTING_KEY_HASH="$(sha256sum "${DEST}/yggdrasil-feed.pub.pem" | awk '{print $1}')"
@@ -579,7 +650,12 @@ jobs:
             DIR="artifacts/feed/${PACKAGE_ARCH}"
             test -s "${DIR}/packages.adb"
             test -s "${DIR}/yggdrasil-feed.pub.pem"
-            test -n "$(find "$DIR" -maxdepth 1 -type f -name '*.apk' -print -quit)"
+            FINAL_APK_COUNT="$(find "$DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)"
+            if [ "$FINAL_APK_COUNT" -ne 2 ]; then
+              echo "ERROR: Expected two APKs in final feed ${PACKAGE_ARCH}; found ${FINAL_APK_COUNT}."
+              find "$DIR" -maxdepth 1 -type f -print | sort
+              exit 1
+            fi
           done
 
           FIRST_ARCH="${FEED_ARCHES[0]}"
