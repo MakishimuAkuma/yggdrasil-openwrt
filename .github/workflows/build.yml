@@ -331,19 +331,21 @@ jobs:
             exit 1
           }
 
-          expected_package_version() {
-            local package_prefix="$1"
-            local makefile
-            case "$package_prefix" in
-              yggdrasil) makefile="${GITHUB_WORKSPACE}/yggdrasil/Makefile" ;;
-              luci-proto-yggdrasil) makefile="${GITHUB_WORKSPACE}/luci-proto-yggdrasil/Makefile" ;;
-              *) echo "ERROR: Unknown package: ${package_prefix}"; return 1 ;;
+          package_makefile() {
+            case "$1" in
+              yggdrasil) printf '%s\n' "${GITHUB_WORKSPACE}/yggdrasil/Makefile" ;;
+              luci-proto-yggdrasil) printf '%s\n' "${GITHUB_WORKSPACE}/luci-proto-yggdrasil/Makefile" ;;
+              *) echo "ERROR: Unknown package: $1"; return 1 ;;
             esac
+          }
+
+          expected_package_version() {
+            local package_prefix="$1" makefile pkg_version pkg_release
+            makefile="$(package_makefile "$package_prefix")" || return 1
             test -s "$makefile" || {
               echo "ERROR: Missing package Makefile: ${makefile}"
               return 1
             }
-            local pkg_version pkg_release
             pkg_version="$(sed -n 's/^PKG_VERSION:=//p' "$makefile" | head -n 1)"
             pkg_release="$(sed -n 's/^PKG_RELEASE:=//p' "$makefile" | head -n 1)"
             [ -n "$pkg_version" ] || {
@@ -352,6 +354,25 @@ jobs:
             }
             [ -n "$pkg_release" ] || pkg_release=1
             printf '%s-r%s\n' "$pkg_version" "$pkg_release"
+          }
+
+          expected_package_arch() {
+            local package_prefix="$1" makefile pkgarch
+            makefile="$(package_makefile "$package_prefix")" || return 1
+            test -s "$makefile" || {
+              echo "ERROR: Missing package Makefile: ${makefile}"
+              return 1
+            }
+            pkgarch="$(sed -n 's/^PKGARCH:=//p' "$makefile" | head -n 1 | tr -d '[:space:]')"
+            case "$pkgarch" in
+              all|noarch) printf 'noarch\n' ;;
+              '') printf '%s\n' "$REQUESTED_ARCH" ;;
+              *)
+                echo "ERROR: Unsupported explicit PKGARCH '${pkgarch}' for ${package_prefix}."
+                echo "Add an explicit, verified APK architecture mapping rather than bypassing validation."
+                return 1
+                ;;
+            esac
           }
 
           read_apk_metadata() {
@@ -386,12 +407,13 @@ jobs:
             local apk="${matches[0]}"
             local relative="${apk#"$PACKAGES_ROOT"/}"
             local package_arch="${relative%%/*}"
-            local package_dir index metadata apk_name apk_version apk_arch expected_version
+            local package_dir index metadata apk_name apk_version apk_arch expected_version expected_arch
             package_dir="$(dirname "$apk")"
             index="${package_dir}/packages.adb"
             metadata="$(read_apk_metadata "$apk")" || return 1
             IFS=$'\t' read -r apk_name apk_version apk_arch <<< "$metadata"
             expected_version="$(expected_package_version "$package_prefix")" || return 1
+            expected_arch="$(expected_package_arch "$package_prefix")" || return 1
 
             echo "Validating ${apk}:"
             echo "  Expected package: ${package_prefix}"
@@ -399,6 +421,7 @@ jobs:
             echo "  Expected version: ${expected_version}"
             echo "  Actual version:   ${apk_version}"
             echo "  Requested arch:   ${REQUESTED_ARCH}"
+            echo "  Expected APK arch:${expected_arch}"
             echo "  APK metadata arch:${apk_arch}"
             echo "  Output directory: ${package_arch}"
 
@@ -410,10 +433,11 @@ jobs:
               echo "ERROR: APK version mismatch."
               return 1
             }
-            if [ "$apk_arch" != "$REQUESTED_ARCH" ] || [ "$package_arch" != "$REQUESTED_ARCH" ]; then
-              echo "ERROR: SDK architecture mismatch; refusing to publish this APK."
-              echo "Requested architecture: ${REQUESTED_ARCH}"
-              echo "APK metadata architecture: ${apk_arch}"
+            if [ "$apk_arch" != "$expected_arch" ] || [ "$package_arch" != "$REQUESTED_ARCH" ]; then
+              echo "ERROR: APK architecture or SDK output-directory mismatch; refusing to publish this APK."
+              echo "Requested SDK architecture: ${REQUESTED_ARCH}"
+              echo "Expected APK metadata architecture: ${expected_arch}"
+              echo "Actual APK metadata architecture: ${apk_arch}"
               echo "Output directory architecture: ${package_arch}"
               return 1
             fi
