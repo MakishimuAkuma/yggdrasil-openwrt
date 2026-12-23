@@ -115,33 +115,42 @@ jobs:
             exit 0
           fi
 
-          SOURCE_URL="https://codeload.github.com/yggdrasil-network/yggdrasil-go/tar.gz/${UPSTREAM_TAG}"
-          TMP="$(mktemp)"
-          trap 'rm -f "$TMP"' EXIT
+          API_URL="https://api.github.com/repos/yggdrasil-network/yggdrasil-go/tarball/${UPSTREAM_TAG}"
 
-          if ! curl -fsSL \
+            TMP="$(mktemp)"
+            HEADERS="$(mktemp)"
+            trap 'rm -f "$TMP" "$HEADERS"' EXIT
+
+            HTTP_CODE="$(curl -sSL \
             --retry 5 \
             --retry-all-errors \
             --retry-delay 3 \
             --connect-timeout 30 \
             --max-time 900 \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
+            -D "$HEADERS" \
             -o "$TMP" \
-            "$SOURCE_URL"; then
-            echo "::error::Failed to download Yggdrasil source archive"
-            exit 1
-          fi
+            -w '%{http_code}' \
+            "$API_URL")"
 
-          if [ ! -s "$TMP" ] || ! tar -tzf "$TMP" >/dev/null 2>&1; then
-            echo "::error::Downloaded Yggdrasil source is empty or invalid"
-            exit 1
-          fi
+            echo "GitHub API download HTTP status: ${HTTP_CODE}"
 
-          HASH="$(sha256sum "$TMP" | awk '{print $1}')"
-          echo "Source SHA256: ${HASH}"
-          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+            if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::GitHub API archive download failed: HTTP ${HTTP_CODE}"
+            tail -n 30 "$HEADERS"
+            exit 1
+            fi
+
+            if [ ! -s "$TMP" ] || ! tar -tzf "$TMP" >/dev/null 2>&1; then
+            echo "::error::Downloaded Yggdrasil archive is invalid"
+            exit 1
+            fi
+
+            HASH="$(sha256sum "$TMP" | awk '{print $1}')"
+
+            echo "Source SHA256: ${HASH}"
+            echo "hash=$HASH" >> "$GITHUB_OUTPUT"
 
   update-makefile:
     name: Update and commit Yggdrasil package metadata
