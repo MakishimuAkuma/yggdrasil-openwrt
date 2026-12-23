@@ -358,6 +358,22 @@ jobs:
 
           expected_package_arch() {
             local package_prefix="$1" makefile pkgarch
+
+            # luci-proto-yggdrasil contains architecture-independent LuCI
+            # protocol integration files. OpenWrt correctly packages it as
+            # noarch for every target, even when it is built by an arch SDK.
+            case "$package_prefix" in
+              luci-proto-yggdrasil)
+                printf 'noarch\n'
+                return 0
+                ;;
+              yggdrasil)
+                printf '%s\n' "$REQUESTED_ARCH"
+                return 0
+                ;;
+            esac
+
+            # Keep a strict Makefile-based fallback for any future package.
             makefile="$(package_makefile "$package_prefix")" || return 1
             test -s "$makefile" || {
               echo "ERROR: Missing package Makefile: ${makefile}"
