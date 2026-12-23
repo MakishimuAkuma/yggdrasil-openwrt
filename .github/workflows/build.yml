@@ -199,7 +199,7 @@ jobs:
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
   discover:
-    name: Discover OpenWrt ${{ env.OPENWRT_VERSION }} Go architectures
+    name: Discover OpenWrt 25.12.7 Go architectures
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: [self-hosted, Linux, X64]
@@ -334,7 +334,7 @@ jobs:
       - name: Build Yggdrasil and LuCI packages
         uses: openwrt/gh-action-sdk@main
         env:
-          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
+          ARCH: ${{ matrix.arch }}-25.12.7
           FEEDNAME: action
           PACKAGES: yggdrasil luci-proto-yggdrasil
           INDEX: 1
