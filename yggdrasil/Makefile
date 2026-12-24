@@ -6,7 +6,7 @@ PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/yggdrasil-network/yggdrasil-go/tar.gz/v0.5.16?
-PKG_HASH:=d9fe06818f394a0eaa42cca2b0fd122c300dece722dd0c8aa6c7a708006d9706
+PKG_HASH:=835f286a8298cc4da86cc43288feaa83e5f904a7314cbe4be0f9bd2e47e12d45
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-go-$(PKG_VERSION)
 
 PKG_MAINTAINER:=William Fleurant <meshnet@protonmail.com>

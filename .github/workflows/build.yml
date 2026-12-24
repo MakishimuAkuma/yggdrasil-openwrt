@@ -4,9 +4,19 @@ on:
   schedule:
     - cron: "0 0 */2 * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and republish the current version"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: yggdrasil-openwrt-release
+  cancel-in-progress: false
 
 env:
   OPENWRT_VERSION: 25.12.7
@@ -24,11 +34,17 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       hash: ${{ steps.check.outputs.hash }}
     steps:
-      - name: Mask runner home path
+      - name: Mask host details
         shell: bash
         run: |
           set -euo pipefail
-          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+          for value in "${HOME:-}" "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" \
+              "${RUNNER_TEMP:-}" "$(uname -n)" "$(id -un)"; do
+            case "$value" in
+              /root|runner|github|docker|ubuntu|debian) continue ;;
+            esac
+            [ "${#value}" -lt 5 ] || echo "::add-mask::$value"
+          done
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -55,6 +71,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
 
@@ -96,6 +113,11 @@ jobs:
             fi
           fi
 
+          if [ "${FORCE:-}" = true ]; then
+            echo "Rebuild requested manually."
+            BUILD=true
+          fi
+
           MAKEFILE_VERSION="$(sed -n 's/^PKG_VERSION:=//p' yggdrasil/Makefile | head -n 1 || true)"
           if [ -n "$MAKEFILE_VERSION" ] &&
              [ "$(printf '%s\n%s\n' "$UPSTREAM_VERSION" "$MAKEFILE_VERSION" |
@@ -115,42 +137,24 @@ jobs:
             exit 0
           fi
 
-          API_URL="https://api.github.com/repos/yggdrasil-network/yggdrasil-go/tarball/${UPSTREAM_TAG}"
+          # Hash the same archive the SDK downloads (PKG_SOURCE_URL). The API
+          # "tarball" endpoint returns a different file with a different hash.
+          SOURCE_URL="https://codeload.github.com/yggdrasil-network/yggdrasil-go/tar.gz/${UPSTREAM_TAG}"
+          TMP="$(mktemp)"
+          trap 'rm -f "$TMP"' EXIT
 
-            TMP="$(mktemp)"
-            HEADERS="$(mktemp)"
-            trap 'rm -f "$TMP" "$HEADERS"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 30 --max-time 900 \
+            -o "$TMP" "$SOURCE_URL"
 
-            HTTP_CODE="$(curl -sSL \
-            --retry 5 \
-            --retry-all-errors \
-            --retry-delay 3 \
-            --connect-timeout 30 \
-            --max-time 900 \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            -D "$HEADERS" \
-            -o "$TMP" \
-            -w '%{http_code}' \
-            "$API_URL")"
-
-            echo "GitHub API download HTTP status: ${HTTP_CODE}"
-
-            if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::GitHub API archive download failed: HTTP ${HTTP_CODE}"
-            tail -n 30 "$HEADERS"
+          if ! tar -tzf "$TMP" >/dev/null 2>&1; then
+            echo "::error::Downloaded Yggdrasil archive is invalid."
             exit 1
-            fi
+          fi
 
-            if [ ! -s "$TMP" ] || ! tar -tzf "$TMP" >/dev/null 2>&1; then
-            echo "::error::Downloaded Yggdrasil archive is invalid"
-            exit 1
-            fi
-
-            HASH="$(sha256sum "$TMP" | awk '{print $1}')"
-
-            echo "Source SHA256: ${HASH}"
-            echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          HASH="$(sha256sum "$TMP" | awk '{print $1}')"
+          echo "Source SHA256: ${HASH}"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
 
   update-makefile:
     name: Update and commit Yggdrasil package metadata
@@ -158,11 +162,17 @@ jobs:
     if: needs.check.outputs.build == 'true'
     runs-on: [self-hosted, Linux, X64]
     steps:
-      - name: Mask runner home path
+      - name: Mask host details
         shell: bash
         run: |
           set -euo pipefail
-          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+          for value in "${HOME:-}" "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" \
+              "${RUNNER_TEMP:-}" "$(uname -n)" "$(id -un)"; do
+            case "$value" in
+              /root|runner|github|docker|ubuntu|debian) continue ;;
+            esac
+            [ "${#value}" -lt 5 ] || echo "::add-mask::$value"
+          done
 
       - name: Checkout workflow branch
         uses: actions/checkout@v6
@@ -217,11 +227,17 @@ jobs:
       matrix: ${{ steps.arch.outputs.matrix }}
       count: ${{ steps.arch.outputs.count }}
     steps:
-      - name: Mask runner home path
+      - name: Mask host details
         shell: bash
         run: |
           set -euo pipefail
-          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+          for value in "${HOME:-}" "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" \
+              "${RUNNER_TEMP:-}" "$(uname -n)" "$(id -un)"; do
+            case "$value" in
+              /root|runner|github|docker|ubuntu|debian) continue ;;
+            esac
+            [ "${#value}" -lt 5 ] || echo "::add-mask::$value"
+          done
 
       - name: Discover published OpenWrt package architectures
         id: arch
@@ -283,11 +299,17 @@ jobs:
       matrix:
         arch: ${{ fromJSON(needs.discover.outputs.matrix).arch }}
     steps:
-      - name: Mask runner home path
+      - name: Mask host details
         shell: bash
         run: |
           set -euo pipefail
-          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+          for value in "${HOME:-}" "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" \
+              "${RUNNER_TEMP:-}" "$(uname -n)" "$(id -un)"; do
+            case "$value" in
+              /root|runner|github|docker|ubuntu|debian) continue ;;
+            esac
+            [ "${#value}" -lt 5 ] || echo "::add-mask::$value"
+          done
 
       - name: Check runner
         shell: bash
@@ -342,19 +364,13 @@ jobs:
           echo "Requested SDK selector: ${{ matrix.arch }}"
 
       - name: Build Yggdrasil and LuCI packages
-        uses: openwrt/gh-action-sdk@main
+        shell: bash
         env:
-          ARCH: ${{ matrix.arch }}-25.12.7
-          FEEDNAME: action
+          SDK_ARCH: ${{ matrix.arch }}
           PACKAGES: yggdrasil luci-proto-yggdrasil
-          INDEX: 1
           PRIVATE_KEY: ${{ secrets.APK_SIGNING_KEY }}
-          NO_REFRESH_CHECK: 1
-          NO_SHFMT_CHECK: 1
-          BUILD_LOG: 1
-          V: s
-          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
-          FEED_DIR: ${{ github.workspace }}
+          OUT_DIR: artifacts
+        run: exec bash .github/scripts/sdk-build.sh
 
       - name: Collect APKs and signed package indexes
         shell: bash
@@ -435,12 +451,14 @@ jobs:
           read_apk_metadata() {
             local apk="$1"
             local metadata_json
-            metadata_json="$(docker run --rm \
-              -v "${apk}:/tmp/package.apk:ro" \
+            # Passed over stdin: a bind mount would be resolved on the Docker
+            # host, which fails when the runner itself is a container.
+            metadata_json="$(docker run --rm -i \
               alpine:3.23 sh -ec '
+                cat > /tmp/package.apk
                 apk add --no-cache apk-tools >/dev/null
                 apk adbdump --format json /tmp/package.apk
-              ')" || {
+              ' < "$apk")" || {
               echo "ERROR: Cannot read APK v3 metadata: ${apk}"
               return 1
             }
@@ -570,11 +588,17 @@ jobs:
     if: needs.check.outputs.build == 'true'
     runs-on: [self-hosted, Linux, X64]
     steps:
-      - name: Mask runner home path
+      - name: Mask host details
         shell: bash
         run: |
           set -euo pipefail
-          [[ -z "${HOME:-}" ]] || echo "::add-mask::$HOME"
+          for value in "${HOME:-}" "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" \
+              "${RUNNER_TEMP:-}" "$(uname -n)" "$(id -un)"; do
+            case "$value" in
+              /root|runner|github|docker|ubuntu|debian) continue ;;
+            esac
+            [ "${#value}" -lt 5 ] || echo "::add-mask::$value"
+          done
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -877,10 +901,10 @@ jobs:
             echo
             echo "Install the public key as \`/etc/apk/keys/yggdrasil-feed.pem\`, then add the appropriate repository URL to your APK repositories configuration."
             echo
-            echo "```sh"
+            echo '```sh'
             echo "apk update"
             echo "apk add yggdrasil luci-proto-yggdrasil"
-            echo "```"
+            echo '```'
           } > "$REPO/README.md"
 
           cd "$REPO"
