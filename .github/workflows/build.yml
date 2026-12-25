@@ -20,7 +20,6 @@ concurrency:
 
 env:
   OPENWRT_VERSION: 25.12.7
-  CONTAINER: ghcr.io/openwrt/sdk
   FEED_BRANCH: gh-pages
   FEED_ROOT: 25.12
 
@@ -77,6 +76,7 @@ jobs:
 
           RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
             -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
             https://api.github.com/repos/yggdrasil-network/yggdrasil-go/releases/latest)"
 
@@ -161,6 +161,8 @@ jobs:
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: [self-hosted, Linux, X64]
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - name: Mask host details
         shell: bash
@@ -232,8 +234,15 @@ jobs:
           git commit -m "Update Yggdrasil to ${TAG}"
           git_retry push origin "HEAD:${GITHUB_REF_NAME}"
 
+      # All architectures are built from this very commit, even if the branch
+      # is changed or force-pushed while the workflow runs or is re-run.
+      - name: Record the commit to build
+        id: commit
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   discover:
-    name: Discover OpenWrt 25.12.7 Go architectures
+    name: Discover OpenWrt Go architectures
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: [self-hosted, Linux, X64]
@@ -343,7 +352,7 @@ jobs:
       - name: Checkout updated package branch
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ needs.update-makefile.outputs.sha }}
           fetch-depth: 1
 
       - name: Verify APK signing secret
@@ -470,7 +479,6 @@ jobs:
             metadata_json="$(docker run --rm -i \
               alpine:3.23 sh -ec '
                 cat > /tmp/package.apk
-                apk add --no-cache apk-tools >/dev/null
                 apk adbdump --format json /tmp/package.apk
               ' < "$apk")" || {
               echo "ERROR: Cannot read APK v3 metadata: ${apk}"
@@ -559,6 +567,11 @@ jobs:
           mkdir -p "${OUT}/release" "${OUT}/metadata"
           : > "${OUT}/metadata/feed-arches.txt"
 
+          for attempt in 1 2 3 4 5; do
+            docker pull -q alpine:3.23 >/dev/null 2>&1 && break
+            [ "$attempt" = 5 ] || sleep $((attempt * 5))
+          done
+
           collect_package yggdrasil
           collect_package luci-proto-yggdrasil
 
@@ -586,7 +599,7 @@ jobs:
           find "$OUT" -maxdepth 5 -type f -print | sort
 
       - name: Upload architecture build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yggdrasil-feed-${{ matrix.arch }}
           path: matrix-output/**
@@ -620,7 +633,7 @@ jobs:
           fetch-depth: 1
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: yggdrasil-feed-*
           path: artifacts
@@ -653,9 +666,6 @@ jobs:
           fi
 
           mkdir -p artifacts/release artifacts/feed
-          declare -A SEEN_APK_HASH=()
-          declare -A SEEN_KEY_HASH=()
-          declare -A SEEN_INDEX_HASH=()
 
           for REQUESTED_ARCH in "${REQUESTED_ARCHES[@]}"; do
             ROOT="artifacts/${REQUESTED_ARCH}"
@@ -812,8 +822,7 @@ jobs:
             for attempt in 1 2 3 4 5; do
               rc=0
               git "$@" || rc=$?
-              # 2: "git ls-remote --exit-code" found no such branch.
-              case "$rc" in 0 | 2) return "$rc" ;; esac
+              [ "$rc" != 0 ] || return 0
               [ "$attempt" = 5 ] || { echo "git $1 failed, retrying..."; sleep $((attempt * 5)); }
             done
             return "$rc"
@@ -823,24 +832,12 @@ jobs:
           trap 'rm -rf "$WORK"' EXIT
           REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-          branch_status=0
-          git_retry ls-remote --exit-code --heads "$REPO_URL" "$FEED_BRANCH" >/dev/null || branch_status=$?
-          if [ "$branch_status" = 0 ]; then
-            git_retry clone --depth 1 --branch "$FEED_BRANCH" "$REPO_URL" "$WORK/repo"
-          elif [ "$branch_status" != 2 ]; then
-            echo "::error::Cannot reach the repository on GitHub."
-            exit 1
-          else
-            mkdir -p "$WORK/repo"
-            git -C "$WORK/repo" init
-            git -C "$WORK/repo" checkout --orphan "$FEED_BRANCH"
-            touch "$WORK/repo/.nojekyll"
-            git -C "$WORK/repo" config user.name "github-actions[bot]"
-            git -C "$WORK/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git -C "$WORK/repo" add .nojekyll
-            git -C "$WORK/repo" commit -m "Initialize Yggdrasil APK feed"
-            git -C "$WORK/repo" remote add origin "$REPO_URL"
-          fi
+          # The branch is rebuilt as a single commit on every release, so it holds
+          # only the current packages. Every run builds all architectures, and
+          # older versions stay in GitHub Releases. Only FEED_BRANCH is replaced.
+          git init -q "$WORK/repo"
+          git -C "$WORK/repo" checkout -q --orphan "$FEED_BRANCH"
+          git -C "$WORK/repo" remote add origin "$REPO_URL"
 
           REPO="$WORK/repo"
           mkdir -p "$REPO/$FEED_ROOT"
@@ -903,13 +900,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
 
-          if git diff --cached --quiet; then
-            echo "Feed is already up to date."
-            exit 0
-          fi
-
-          git commit -m "Publish Yggdrasil ${TAG} APK feed"
-          git_retry push origin "$FEED_BRANCH"
+          git commit -q -m "Publish Yggdrasil ${TAG} APK feed"
+          git_retry push --force origin "HEAD:refs/heads/${FEED_BRANCH}"
 
       - name: Write installation instructions
         shell: bash
@@ -953,6 +945,18 @@ jobs:
     if: needs.check.outputs.build != 'true'
     runs-on: [self-hosted, Linux, X64]
     steps:
+      - name: Mask host details
+        shell: bash
+        run: |
+          set -euo pipefail
+          for value in "${HOME:-}" "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" \
+              "${RUNNER_TEMP:-}" "$(uname -n)" "$(id -un)"; do
+            case "$value" in
+              /root|runner|github|docker|ubuntu|debian) continue ;;
+            esac
+            [ "${#value}" -lt 5 ] || echo "::add-mask::$value"
+          done
+
       - name: Show status
         shell: bash
         run: |

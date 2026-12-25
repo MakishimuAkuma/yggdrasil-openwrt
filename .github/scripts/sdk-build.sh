@@ -12,7 +12,7 @@
 #
 # Required environment:
 #   SDK_ARCH         package architecture, e.g. x86_64
-#   OPENWRT_VERSION  e.g. 25.12.6
+#   OPENWRT_VERSION  e.g. 25.12.7
 #   PACKAGES         space-separated package directories in the repository
 #   PRIVATE_KEY      APK signing key (PEM)
 #   OUT_DIR          output directory; receives bin/ and logs/
@@ -59,7 +59,7 @@ sanitize() {
     done
     # Keep log text from being read as a workflow command.
     printf '%s\n' "${line/#::/: :}"
-  done
+  done | sed -E 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/***/g' # Docker errors show local IPs
 }
 
 docker image inspect "$IMAGE" >/dev/null 2>&1 || image_pulled=true
